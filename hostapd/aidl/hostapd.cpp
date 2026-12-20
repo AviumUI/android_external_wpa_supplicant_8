@@ -334,6 +334,8 @@ int get_oper_center_freq_6g_seg0_idx(int chwidth, int channel)
 	case 160:
 		return (channel & 0xFE1) + 14;
 	case 320:
+		if (channel >= 193 && channel <= 221)
+			return 191;
 		return (channel & 0xFC1) + 30;
 	default:
 		return -1;
@@ -362,6 +364,88 @@ int get_oper_center_freq_seg0_idx(int chwidth, int band, int channel)
 
 	period = (channel % ch_base) * 5 / chwidth;
 	return ch_base + ((period * chwidth) / 5) + ((chwidth - 20) / 10);
+}
+
+int32_t getFixedChannelSecOffset(uint32_t band, int32_t channel)
+{
+	if (band == static_cast<uint32_t>(band2Ghz)) {
+		if (channel >= BAND_24_GHZ_FIRST_CH_NUM && channel < 9) {
+			return 1;
+		}
+		if (channel >= 9 && channel < BAND_24_GHZ_LAST_CH_NUM) {
+			return -1;
+		}
+		return 0;
+	}
+	if (band & static_cast<uint32_t>(band5Ghz)) {
+		switch (channel) {
+		case 36:
+		case 44:
+		case 52:
+		case 60:
+		case 100:
+		case 108:
+		case 116:
+		case 124:
+		case 132:
+		case 140:
+		case 149:
+		case 157:
+			return 1;
+		case 40:
+		case 48:
+		case 56:
+		case 64:
+		case 104:
+		case 112:
+		case 120:
+		case 128:
+		case 136:
+		case 144:
+		case 153:
+		case 161:
+			return -1;
+		default:
+			// 20 MHz-only channels (e.g. ch 165)
+			return 0;
+		}
+	}
+	if (band & static_cast<uint32_t>(band6Ghz)) {
+		// Ch 2 (op_class 136) and ch 233 are 20 MHz-only.
+		if (channel == 2 || channel == 233) {
+			return 0;
+		}
+		if ((channel & 0x7) == 0x1) {
+			return 1;
+		}
+		if ((channel & 0x7) == 0x5) {
+			return -1;
+		}
+		return 0;
+	}
+	return 0;
+}
+
+bool is5GhzChannel160MhzSupported(int32_t channel)
+{
+	return (channel >= 36 && channel <= 64) ||
+	       (channel >= 100 && channel <= 128);
+}
+
+bool is5GhzChannel80MhzSupported(int32_t channel)
+{
+	return (channel >= 36 && channel <= 64) ||
+	       (channel >= 100 && channel <= 144) ||
+	       (channel >= 149 && channel <= 161);
+}
+
+void removeHostapdIface(struct hapd_interfaces* interfaces, const std::string& iface_name)
+{
+	std::vector<char> remove_iface_param_vec(
+	    iface_name.c_str(), iface_name.c_str() + iface_name.size() + 1);
+	if (hostapd_remove_iface(interfaces, remove_iface_param_vec.data()) < 0) {
+		wpa_printf(MSG_INFO, "Remove interface %s failed", iface_name.c_str());
+	}
 }
 
 bool validatePassphrase(int passphrase_len, int min_len, int max_len)
@@ -436,6 +520,11 @@ std::string CreateHostapdConfig(
 	bool is_2Ghz_band_only = band == static_cast<uint32_t>(band2Ghz);
 	bool is_6Ghz_band_only = band == static_cast<uint32_t>(band6Ghz);
 	bool is_60Ghz_band_only = band == static_cast<uint32_t>(band60Ghz);
+	bool is_60Ghz_used = (band & band60Ghz) != 0;
+#ifdef CONFIG_IEEE80211BE
+	const bool use_mld = iface_params.hwModeParams.enable80211BE && !is_60Ghz_used
+		&& iface_params.usesMlo && areAidlServiceAndClientAtLeastVersion(2);
+#endif /* CONFIG_IEEE80211BE */
 	std::string encryption_config_as_string;
 	switch (nw_params.encryptionType) {
 	case EncryptionType::NONE:
@@ -499,7 +588,7 @@ std::string CreateHostapdConfig(
 				"sae_pwe=%d\n"
 				"sae_password=%s",
 #ifdef CONFIG_IEEE80211BE
-				iface_params.hwModeParams.enable80211BE ?
+				use_mld ?
 					"SAE SAE-EXT-KEY" : "SAE",
 #else
 					"SAE",
@@ -517,7 +606,7 @@ std::string CreateHostapdConfig(
 				"sae_password=%s",
 				is_60Ghz_band_only ? "GCMP" : "CCMP",
 #ifdef CONFIG_IEEE80211BE
-				iface_params.hwModeParams.enable80211BE ?
+				use_mld ?
 					"WPA-PSK SAE SAE-EXT-KEY" : "WPA-PSK SAE",
 #else
 					"WPA-PSK SAE",
@@ -540,7 +629,7 @@ std::string CreateHostapdConfig(
 			"sae_password=%s",
 			is_60Ghz_band_only ? "GCMP" : "CCMP",
 #ifdef CONFIG_IEEE80211BE
-			iface_params.hwModeParams.enable80211BE ? "SAE SAE-EXT-KEY" : "SAE",
+			use_mld ? "SAE SAE-EXT-KEY" : "SAE",
 #else
 			"SAE",
 #endif
@@ -571,9 +660,8 @@ std::string CreateHostapdConfig(
 	std::string hw_mode_as_string;
 	std::string enable_edmg_as_string;
 	std::string edmg_channel_as_string;
-	bool is_60Ghz_used = false;
 
-	if (((band & band60Ghz) != 0)) {
+	if (is_60Ghz_used) {
 		hw_mode_as_string = "hw_mode=ad";
 		if (iface_params.hwModeParams.enableEdmg) {
 			enable_edmg_as_string = "enable_edmg=1";
@@ -581,7 +669,6 @@ std::string CreateHostapdConfig(
 				"edmg_channel=%d",
 				channelParams.channel);
 		}
-		is_60Ghz_used = true;
 	} else if ((band & band2Ghz) != 0) {
 		if (((band & band5Ghz) != 0)
 		    || ((band & band6Ghz) != 0)) {
@@ -618,25 +705,17 @@ std::string CreateHostapdConfig(
 #ifdef CONFIG_IEEE80211BE
 	if (iface_params.hwModeParams.enable80211BE && !is_60Ghz_used) {
 		eht_params_as_string = "ieee80211be=1\n";
-		if (areAidlServiceAndClientAtLeastVersion(2)) {
-			std::string interface_mac_addr = getInterfaceMacAddress(
-					iface_params.usesMlo ? br_name : iface_params.name);
+		if (use_mld) {
+			std::string interface_mac_addr = getInterfaceMacAddress(br_name);
 			if (interface_mac_addr.empty()) {
 				wpa_printf(MSG_ERROR,
-				    "Unable to set interface mac address as bssid for 11BE SAP");
+				    "Unable to set interface mac address as mld_addr for 11BE SAP");
 				return "";
 			}
-			if (iface_params.usesMlo) {
-				eht_params_as_string += StringPrintf(
-					"mld_addr=%s\n"
-					"mld_ap=1\n",
-					interface_mac_addr.c_str());
-			} else {
-				eht_params_as_string += StringPrintf(
-					"bssid=%s\n"
-					"mld_ap=1\n",
-					interface_mac_addr.c_str());
-            }
+			eht_params_as_string += StringPrintf(
+				"mld_addr=%s\n"
+				"mld_ap=1\n",
+				interface_mac_addr.c_str());
 		}
 		if (areAidlServiceAndClientAtLeastVersion(4)) {
 			eht_params_as_string += StringPrintf(
@@ -655,7 +734,112 @@ std::string CreateHostapdConfig(
 	int32_t sec_channel = 0;
 	enum oper_chan_width chanwidth = CONF_OPER_CHWIDTH_USE_HT;
 	std::string ht_cap_vht_oper_he_oper_eht_oper_chwidth_as_string;
-	switch (iface_params.hwModeParams.maximumChannelBandwidth) {
+
+	ChannelBandwidth effective_bw = iface_params.hwModeParams.maximumChannelBandwidth;
+	const bool supports_wide_chwidth = iface_params.hwModeParams.enable80211AC ||
+		iface_params.hwModeParams.enable80211AX ||
+		iface_params.hwModeParams.enable80211BE;
+
+	if (is_60Ghz_used) {
+		effective_bw = ChannelBandwidth::BANDWIDTH_AUTO;
+	} else if (is_2Ghz_band_only) {
+		if (effective_bw == ChannelBandwidth::BANDWIDTH_80 ||
+		    effective_bw == ChannelBandwidth::BANDWIDTH_80P80 ||
+		    effective_bw == ChannelBandwidth::BANDWIDTH_160 ||
+		    effective_bw == ChannelBandwidth::BANDWIDTH_320) {
+			effective_bw = iface_params.hwModeParams.enable80211N ?
+				ChannelBandwidth::BANDWIDTH_40 :
+				ChannelBandwidth::BANDWIDTH_20;
+		} else if (effective_bw == ChannelBandwidth::BANDWIDTH_40 &&
+			   !iface_params.hwModeParams.enable80211N) {
+			effective_bw = ChannelBandwidth::BANDWIDTH_20;
+		}
+		if (!channelParams.enableAcs &&
+		    effective_bw == ChannelBandwidth::BANDWIDTH_40 &&
+		    getFixedChannelSecOffset(band, channelParams.channel) == 0) {
+			effective_bw = ChannelBandwidth::BANDWIDTH_20;
+		}
+	} else {
+		if (!supports_wide_chwidth &&
+		    (effective_bw == ChannelBandwidth::BANDWIDTH_80 ||
+		     effective_bw == ChannelBandwidth::BANDWIDTH_80P80 ||
+		     effective_bw == ChannelBandwidth::BANDWIDTH_160 ||
+		     effective_bw == ChannelBandwidth::BANDWIDTH_320)) {
+			effective_bw = iface_params.hwModeParams.enable80211N ?
+				ChannelBandwidth::BANDWIDTH_40 :
+				ChannelBandwidth::BANDWIDTH_20;
+		}
+		if ((band & band6Ghz) == 0) {
+			// 5 GHz does not support 320 MHz.
+			if (effective_bw == ChannelBandwidth::BANDWIDTH_320) {
+				effective_bw = ChannelBandwidth::BANDWIDTH_160;
+			}
+			if (!channelParams.enableAcs && (band & band5Ghz) != 0) {
+				if (getFixedChannelSecOffset(band, channelParams.channel) == 0) {
+					// 20 MHz-only channel (e.g. ch 165)
+					effective_bw = ChannelBandwidth::BANDWIDTH_20;
+				} else if (!is5GhzChannel80MhzSupported(channelParams.channel)) {
+					if (effective_bw != ChannelBandwidth::BANDWIDTH_20 &&
+					    effective_bw != ChannelBandwidth::BANDWIDTH_20_NOHT) {
+						effective_bw = ChannelBandwidth::BANDWIDTH_40;
+					}
+				} else if (!is5GhzChannel160MhzSupported(channelParams.channel) &&
+					   effective_bw == ChannelBandwidth::BANDWIDTH_160) {
+					effective_bw = ChannelBandwidth::BANDWIDTH_80;
+				}
+			}
+		} else {
+			// 6 GHz: 320 MHz requires 802.11be support.
+			if (effective_bw == ChannelBandwidth::BANDWIDTH_320) {
+#ifdef CONFIG_IEEE80211BE
+				if (!iface_params.hwModeParams.enable80211BE) {
+					effective_bw = ChannelBandwidth::BANDWIDTH_160;
+				}
+#else
+				effective_bw = ChannelBandwidth::BANDWIDTH_160;
+#endif /* CONFIG_IEEE80211BE */
+			}
+			if (!channelParams.enableAcs) {
+				if (getFixedChannelSecOffset(band, channelParams.channel) == 0) {
+					// 20 MHz-only channel (e.g. ch 2 or ch 233)
+					effective_bw = ChannelBandwidth::BANDWIDTH_20;
+				} else if (channelParams.channel > 221 &&
+					   effective_bw != ChannelBandwidth::BANDWIDTH_20 &&
+					   effective_bw != ChannelBandwidth::BANDWIDTH_20_NOHT) {
+					effective_bw = ChannelBandwidth::BANDWIDTH_40;
+				}
+			}
+		}
+	}
+
+	auto getSecChannelForWide = [&]() -> int32_t {
+		if (is_60Ghz_used) {
+			return 0;
+		}
+		if (channelParams.enableAcs) {
+			return 1;
+		}
+		return getFixedChannelSecOffset(band, channelParams.channel);
+	};
+
+	auto getHt40CapabLine = [&](int32_t sec_ch) -> std::string {
+		if (is_60Ghz_used) {
+			return "";
+		}
+		if (channelParams.enableAcs) {
+			return "ht_capab=[HT40+][HT40-]\n";
+		}
+		if (sec_ch == 1) {
+			return "ht_capab=[HT40+]\n";
+		}
+		if (sec_ch == -1) {
+			return "ht_capab=[HT40-]\n";
+		}
+		return "";
+	};
+
+	switch (effective_bw) {
+	case ChannelBandwidth::BANDWIDTH_20_NOHT:
 	case ChannelBandwidth::BANDWIDTH_20:
 		ht_cap_vht_oper_he_oper_eht_oper_chwidth_as_string = StringPrintf(
 #ifdef CONFIG_IEEE80211BE
@@ -668,9 +852,9 @@ std::string CreateHostapdConfig(
 			"%s", ((band & band6Ghz) && channelParams.enableAcs) ? "op_class=131" : "");
 		break;
 	case ChannelBandwidth::BANDWIDTH_40:
-		sec_channel = 1;
+		sec_channel = getSecChannelForWide();
 		ht_cap_vht_oper_he_oper_eht_oper_chwidth_as_string = StringPrintf(
-			"ht_capab=[HT40+]\n"
+			"%s"
 #ifdef CONFIG_IEEE80211BE
 			"eht_oper_chwidth=0\n"
 #endif /* CONFIG_IEEE80211BE */
@@ -678,13 +862,15 @@ std::string CreateHostapdConfig(
 			"he_oper_chwidth=0\n"
 #endif
 			"vht_oper_chwidth=0\n"
-			"%s", ((band & band6Ghz) && channelParams.enableAcs) ? "op_class=132" : "");
+			"%s",
+			getHt40CapabLine(sec_channel).c_str(),
+			((band & band6Ghz) && channelParams.enableAcs) ? "op_class=132" : "");
 		break;
 	case ChannelBandwidth::BANDWIDTH_80:
-		sec_channel = 1;
+		sec_channel = getSecChannelForWide();
 		chanwidth = CONF_OPER_CHWIDTH_80MHZ;
 		ht_cap_vht_oper_he_oper_eht_oper_chwidth_as_string = StringPrintf(
-			"ht_capab=[HT40+]\n"
+			"%s"
 #ifdef CONFIG_IEEE80211BE
 			"eht_oper_chwidth=%d\n"
 #endif /* CONFIG_IEEE80211BE */
@@ -693,20 +879,24 @@ std::string CreateHostapdConfig(
 #endif
 			"vht_oper_chwidth=%d\n"
 			"%s",
+			getHt40CapabLine(sec_channel).c_str(),
 #ifdef CONFIG_IEEE80211BE
 			(iface_params.hwModeParams.enable80211BE && !is_60Ghz_used) ? 1 : 0,
 #endif
 #ifdef CONFIG_IEEE80211AX
 			(iface_params.hwModeParams.enable80211AX && !is_60Ghz_used) ? 1 : 0,
 #endif
-			iface_params.hwModeParams.enable80211AC ? 1 : 0,
+			(iface_params.hwModeParams.enable80211AC && !is_6Ghz_band_only) ? 1 : 0,
 			((band & band6Ghz) && channelParams.enableAcs) ? "op_class=133\n" : "");
 		break;
-	case ChannelBandwidth::BANDWIDTH_160:
-		sec_channel = 1;
+	case ChannelBandwidth::BANDWIDTH_160: {
+		sec_channel = getSecChannelForWide();
 		chanwidth = CONF_OPER_CHWIDTH_160MHZ;
+		bool enable_vht160 = iface_params.hwModeParams.enable80211AC &&
+			!is_2Ghz_band_only && !is_6Ghz_band_only && !is_60Ghz_used;
 		ht_cap_vht_oper_he_oper_eht_oper_chwidth_as_string = StringPrintf(
-			"ht_capab=[HT40+]\n"
+			"%s"
+			"%s"
 #ifdef CONFIG_IEEE80211BE
 			"eht_oper_chwidth=%d\n"
 #endif /* CONFIG_IEEE80211BE */
@@ -715,46 +905,59 @@ std::string CreateHostapdConfig(
 #endif
 			"vht_oper_chwidth=%d\n"
 			"%s",
+			getHt40CapabLine(sec_channel).c_str(),
+			enable_vht160 ? "vht_capab=[VHT160]\n" : "",
 #ifdef CONFIG_IEEE80211BE
 			(iface_params.hwModeParams.enable80211BE && !is_60Ghz_used) ? 2 : 0,
 #endif
 #ifdef CONFIG_IEEE80211AX
 			(iface_params.hwModeParams.enable80211AX && !is_60Ghz_used) ? 2 : 0,
 #endif
-			iface_params.hwModeParams.enable80211AC ? 2 : 0,
+			enable_vht160 ? 2 : 0,
 			((band & band6Ghz) && channelParams.enableAcs) ? "op_class=134\n" : "");
 		break;
+	}
 	case ChannelBandwidth::BANDWIDTH_320:
-		sec_channel = 1;
+		sec_channel = getSecChannelForWide();
 		chanwidth = CONF_OPER_CHWIDTH_320MHZ;
-		FALLTHROUGH_INTENDED;
+		ht_cap_vht_oper_he_oper_eht_oper_chwidth_as_string = StringPrintf(
+			"%s"
+#ifdef CONFIG_IEEE80211BE
+			"eht_oper_chwidth=%d\n"
+#endif /* CONFIG_IEEE80211BE */
+#ifdef CONFIG_IEEE80211AX
+			"he_oper_chwidth=%d\n"
+#endif
+			"vht_oper_chwidth=0\n"
+			"%s",
+			getHt40CapabLine(sec_channel).c_str(),
+#ifdef CONFIG_IEEE80211BE
+			static_cast<int>(CONF_OPER_CHWIDTH_320MHZ),
+#endif
+#ifdef CONFIG_IEEE80211AX
+			(iface_params.hwModeParams.enable80211AX && !is_60Ghz_used) ? 2 : 0,
+#endif
+			((band & band6Ghz) && channelParams.enableAcs) ? "op_class=137\n" : "");
+		break;
 	default:
 		if (!is_2Ghz_band_only && !is_60Ghz_used) {
-			sec_channel = 1;
-			if (iface_params.hwModeParams.enable80211AC) {
+			if (supports_wide_chwidth) {
+				sec_channel = getSecChannelForWide();
 				chanwidth = CONF_OPER_CHWIDTH_80MHZ;
 				ht_cap_vht_oper_he_oper_eht_oper_chwidth_as_string =
-					"ht_capab=[HT40+]\n"
+					getHt40CapabLine(sec_channel);
+			} else if (iface_params.hwModeParams.enable80211N) {
+				sec_channel = getSecChannelForWide();
+				ht_cap_vht_oper_he_oper_eht_oper_chwidth_as_string =
+					getHt40CapabLine(sec_channel);
+			}
+			if (iface_params.hwModeParams.enable80211AC && !is_6Ghz_band_only) {
+				ht_cap_vht_oper_he_oper_eht_oper_chwidth_as_string +=
 					"vht_oper_chwidth=1\n";
 			}
-			if (band & band6Ghz) {
-				chanwidth = CONF_OPER_CHWIDTH_160MHZ;
-#ifdef CONFIG_IEEE80211BE
-				if (iface_params.hwModeParams.enable80211BE) {
-					chanwidth = CONF_OPER_CHWIDTH_320MHZ;
-				}
-#endif /* CONFIG_IEEE80211BE */
-				if (channelParams.enableAcs) {
-#ifdef CONFIG_IEEE80211BE
-					if (iface_params.hwModeParams.enable80211BE) {
-						ht_cap_vht_oper_he_oper_eht_oper_chwidth_as_string += "op_class=137\n";
-					} else {
-						ht_cap_vht_oper_he_oper_eht_oper_chwidth_as_string += "op_class=134\n";
-					}
-#else /* CONFIG_IEEE80211BE */
-					ht_cap_vht_oper_he_oper_eht_oper_chwidth_as_string += "op_class=134\n";
-#endif /* CONFIG_IEEE80211BE */
-				}
+			if ((band & band6Ghz) && channelParams.enableAcs) {
+				ht_cap_vht_oper_he_oper_eht_oper_chwidth_as_string +=
+					"op_class=133\n";
 			}
 #ifdef CONFIG_IEEE80211AX
 			if (iface_params.hwModeParams.enable80211AX) {
@@ -804,12 +1007,10 @@ std::string CreateHostapdConfig(
 			   channelParams.channel, band);
 			return "";
 		}
-		if (is_2Ghz_band_only && iface_params.hwModeParams.enable80211N) {
-			if (channelParams.channel < 9) {
-				sec_channel = 1;
-			} else  if (channelParams.channel != BAND_24_GHZ_LAST_CH_NUM) {
-				sec_channel = -1;
-			}
+		if (is_2Ghz_band_only && iface_params.hwModeParams.enable80211N &&
+		    effective_bw != ChannelBandwidth::BANDWIDTH_20 &&
+		    effective_bw != ChannelBandwidth::BANDWIDTH_20_NOHT) {
+			sec_channel = getFixedChannelSecOffset(band, channelParams.channel);
 		}
 		mode = ieee80211_freq_to_channel_ext(freq, sec_channel, chanwidth, &op_class,
 						     &chan);
@@ -825,14 +1026,20 @@ std::string CreateHostapdConfig(
 			"op_class=%d",
 			channelParams.channel, op_class);
 		if (chanwidth != CONF_OPER_CHWIDTH_USE_HT) {
-			int center_segment0 = get_oper_center_freq_seg0_idx(op_class_to_bandwidth(op_class), band,
+			int bw_mhz = op_class_to_bandwidth(op_class);
+			int center_segment0 = get_oper_center_freq_seg0_idx(bw_mhz, band,
 				channelParams.channel);
-			ht_cap_vht_oper_he_oper_eht_oper_chwidth_as_string +=
-				StringPrintf("vht_oper_centr_freq_seg0_idx=%d\n", center_segment0);
+			if (!is_6Ghz_band_only) {
+				ht_cap_vht_oper_he_oper_eht_oper_chwidth_as_string +=
+					StringPrintf("vht_oper_centr_freq_seg0_idx=%d\n", center_segment0);
+			}
 #ifdef CONFIG_IEEE80211AX
 			if (iface_params.hwModeParams.enable80211AX) {
+				int he_center_segment0 = (bw_mhz == 320) ?
+					get_oper_center_freq_seg0_idx(160, band, channelParams.channel) :
+					center_segment0;
 				ht_cap_vht_oper_he_oper_eht_oper_chwidth_as_string +=
-					StringPrintf("he_oper_centr_freq_seg0_idx=%d\n", center_segment0);
+					StringPrintf("he_oper_centr_freq_seg0_idx=%d\n", he_center_segment0);
 			}
 #endif /* CONFIG_IEEE80211AX */
 #ifdef CONFIG_IEEE80211BE
@@ -1286,6 +1493,12 @@ std::vector<uint8_t>  generateRandomOweSsid()
 				"Invalid encryptionType (OWE transition) for MLO SAP.");
 	}
 	// start BSS on specified bands
+	std::vector<std::string> added_ifaces;
+	auto cleanup_added_ifaces = [&]() {
+		for (auto it = added_ifaces.rbegin(); it != added_ifaces.rend(); ++it) {
+			removeHostapdIface(interfaces_, *it);
+		}
+	};
 	for (std::size_t i = 0; i < channelParamsListSize; i ++) {
 		IfaceParams iface_params_new = iface_params;
 		NetworkParams nw_params_new = nw_params;
@@ -1308,8 +1521,10 @@ std::vector<uint8_t>  generateRandomOweSsid()
 		if (!status.isOk()) {
 			wpa_printf(MSG_ERROR, "Failed to addAccessPoint %s",
 				   managed_instances[i].c_str());
+			cleanup_added_ifaces();
 			return status;
 		}
+		added_ifaces.push_back(iface_params.usesMlo ? br_name : managed_instances[i]);
 	}
 
 	if (iface_params.usesMlo) {
@@ -1326,11 +1541,12 @@ std::vector<uint8_t>  generateRandomOweSsid()
 					wpa_printf(
 					MSG_ERROR, "Enabling interface %s failed on %zu",
 						iface_params.name.c_str(), i);
+					cleanup_added_ifaces();
 					return createStatus(HostapdStatusCode::FAILURE_UNKNOWN);
 				}
 			}
 		}
-    }
+	}
 	// Save bridge interface info
 	br_interfaces_[br_name] = managed_instances;
 	return ndk::ScopedAStatus::ok();
@@ -1593,6 +1809,7 @@ struct hostapd_data * hostapd_get_iface_by_link_id(struct hapd_interfaces *inter
 		wpa_printf(
 			MSG_ERROR, "Enabling interface %s failed",
 			iface_params.name.c_str());
+		removeHostapdIface(interfaces_, iface_params.name);
 		return createStatus(HostapdStatusCode::FAILURE_UNKNOWN);
 	}
 	return ndk::ScopedAStatus::ok();
