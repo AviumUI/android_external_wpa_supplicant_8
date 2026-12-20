@@ -722,6 +722,42 @@ static int ieee80211ac_supported_vht_capab(struct hostapd_iface *iface)
 		}
 	}
 
+	if ((conf & VHT_CAP_SUPP_CHAN_WIDTH_160MHZ) &&
+	    !(hw & VHT_CAP_SUPP_CHAN_WIDTH_MASK)) {
+		wpa_printf(MSG_WARNING,
+			   "Driver does not support 160 MHz VHT capability; "
+			   "downgrading channel width");
+		iface->conf->vht_capab &= ~(VHT_CAP_SUPP_CHAN_WIDTH_MASK |
+					    VHT_CAP_SHORT_GI_160);
+		conf = iface->conf->vht_capab;
+		if (hostapd_get_oper_chwidth(iface->conf) ==
+		    CONF_OPER_CHWIDTH_160MHZ) {
+			if (hw) {
+				u8 seg0 = hostapd_get_oper_centr_freq_seg0_idx(
+					iface->conf);
+				hostapd_set_oper_chwidth(
+					iface->conf, CONF_OPER_CHWIDTH_80MHZ);
+				if (iface->conf->op_class == 129)
+					iface->conf->op_class = 128;
+				if (seg0 && iface->conf->channel) {
+					if (iface->conf->channel < seg0)
+						seg0 -= 8;
+					else
+						seg0 += 8;
+					hostapd_set_oper_centr_freq_seg0_idx(
+						iface->conf, seg0);
+				}
+			} else {
+				hostapd_set_oper_chwidth(
+					iface->conf, CONF_OPER_CHWIDTH_USE_HT);
+				if (iface->conf->op_class == 129)
+					iface->conf->op_class = 0;
+				hostapd_set_oper_centr_freq_seg0_idx(
+					iface->conf, 0);
+			}
+		}
+	}
+
 	return ieee80211ac_cap_check(hw, conf);
 }
 #endif /* CONFIG_IEEE80211AC */
